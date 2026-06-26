@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Device Admin policy declaration.
+  This tells Android what device admin capabilities DeepWork uses.
+  Required for the uninstall protection to work.
+-->
+<device-admin>
+    <uses-policies>
+        <!-- Required to be a device admin — enables uninstall protection -->
+        <limit-password />
+    </uses-policies>
+</device-admin>

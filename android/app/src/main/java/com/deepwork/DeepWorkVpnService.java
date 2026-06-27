@@ -5,8 +5,11 @@ import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.net.VpnService;
 import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.ParcelFileDescriptor;
 import android.util.Log;
 
@@ -14,12 +17,8 @@ import androidx.core.app.NotificationCompat;
 
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
-import java.net.InetAddress;
-import java.net.UnknownHostException;
 import java.nio.ByteBuffer;
-import java.util.ArrayList;
 import java.util.HashSet;
-import java.util.List;
 import java.util.Set;
 
 /**
@@ -38,14 +37,19 @@ public class DeepWorkVpnService extends VpnService {
     private static final String CHANNEL_ID = "deepwork_vpn";
     private static final int NOTIF_ID = 1001;
 
-    // Shared between service and React Native module
+    // Shared with React Native module and alarm receiver
     public static Set<String> blockedDomains = new HashSet<>();
     public static boolean sessionActive = false;
     public static int remainingSeconds = 0;
+    public static String sessionGoal = "";
 
     private ParcelFileDescriptor vpnInterface;
     private Thread vpnThread;
     private volatile boolean running = false;
+
+    // Internal countdown — only active when session started from calendar alarm (no JS timer)
+    private Handler timerHandler;
+    private Runnable timerRunnable;
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
@@ -59,9 +63,44 @@ public class DeepWorkVpnService extends VpnService {
             return START_STICKY;
         }
 
+        // Started from calendar alarm — carry session params and run internal timer
+        int sessionDuration = intent != null ? intent.getIntExtra("sessionDuration", 0) : 0;
+        String goal = intent != null ? intent.getStringExtra("sessionGoal") : null;
+        if (goal != null) sessionGoal = goal;
+        if (sessionDuration > 0) remainingSeconds = sessionDuration;
+
         startForeground(NOTIF_ID, buildNotification());
         startVpn();
+
+        if (sessionDuration > 0) startInternalTimer();
         return START_STICKY;
+    }
+
+    private void startInternalTimer() {
+        timerHandler = new Handler(Looper.getMainLooper());
+        timerRunnable = new Runnable() {
+            @Override
+            public void run() {
+                if (!running || !sessionActive) return;
+                if (remainingSeconds > 0) {
+                    remainingSeconds--;
+                    // Update notification every minute
+                    if (remainingSeconds % 60 == 0) refreshNotification();
+                    // Persist every 30s for boot recovery
+                    if (remainingSeconds % 30 == 0) persistRemaining();
+                    timerHandler.postDelayed(this, 1000);
+                } else {
+                    stopVpn();
+                }
+            }
+        };
+        timerHandler.postDelayed(timerRunnable, 1000);
+    }
+
+    private void persistRemaining() {
+        getSharedPreferences("DeepWorkSession", MODE_PRIVATE).edit()
+            .putInt("remainingSeconds", remainingSeconds)
+            .apply();
     }
 
     void refreshNotification() {
@@ -241,8 +280,10 @@ public class DeepWorkVpnService extends VpnService {
     private void stopVpn() {
         running = false;
         sessionActive = false;
+        if (timerHandler != null && timerRunnable != null) timerHandler.removeCallbacks(timerRunnable);
         if (vpnThread != null) vpnThread.interrupt();
         try { if (vpnInterface != null) vpnInterface.close(); } catch (Exception e) { /* ignore */ }
+        getSharedPreferences("DeepWorkSession", MODE_PRIVATE).edit().clear().apply();
         stopForeground(true);
         stopSelf();
     }
@@ -261,9 +302,12 @@ public class DeepWorkVpnService extends VpnService {
         String timeText = remainingSeconds > 0
             ? formatTime(remainingSeconds) + " remaining — stay focused"
             : "Distractions are blocked. Stay focused.";
+        String notifTitle = (sessionGoal != null && !sessionGoal.isEmpty())
+            ? "🔒 " + sessionGoal
+            : "🔒 DeepWork — Session Active";
 
         return new NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("🔒 DeepWork — Session Active")
+            .setContentTitle(notifTitle)
             .setContentText(timeText)
             .setSmallIcon(android.R.drawable.ic_lock_lock)
             .setContentIntent(pending)

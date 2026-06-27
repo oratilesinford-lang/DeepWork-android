@@ -1,13 +1,13 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import {
   View, Text, TextInput, TouchableOpacity, ScrollView, StyleSheet,
   StatusBar, Modal, NativeEventEmitter, NativeModules, Alert,
-  Platform, AppState,
+  Platform, AppState, PermissionsAndroid,
 } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import Svg, { Circle } from 'react-native-svg';
 
-const { VpnModule } = NativeModules;
+const { VpnModule, CalendarModule } = NativeModules;
 const vpnEvents = VpnModule ? new NativeEventEmitter(VpnModule) : null;
 
 // ── Design tokens ──────────────────────────────────────────────────────────────
@@ -28,6 +28,12 @@ const DEFAULT_VITAL_SITES = [
   'gmail.com', 'calendar.google.com', 'outlook.com',
 ];
 
+// Study-related keywords — if event title matches, YouTube Study Mode auto-enables
+const STUDY_KEYWORDS = [
+  'study', 'learn', 'lecture', 'class', 'homework', 'assignment',
+  'revision', 'exam', 'course', 'tutorial', 'research', 'reading',
+];
+
 const YT_STUDY_DOMAINS = ['youtube.com', 'googlevideo.com', 'ytimg.com'];
 
 const PRESETS: Record<string, string[]> = {
@@ -39,18 +45,36 @@ const PRESETS: Record<string, string[]> = {
   'No Entertainment': [
     'netflix.com', 'youtube.com', 'twitch.tv', 'hulu.com', 'disneyplus.com',
     'primevideo.com', 'spotify.com', 'soundcloud.com', 'crunchyroll.com',
-    'funimation.com', 'dazn.com', 'espn.com',
   ],
   'No News': [
     'cnn.com', 'bbc.com', 'foxnews.com', 'nytimes.com', 'theguardian.com',
-    'washingtonpost.com', 'nbcnews.com', 'abcnews.go.com', 'bloomberg.com',
-    'reuters.com', 'apnews.com', 'news.ycombinator.com',
+    'washingtonpost.com', 'nbcnews.com', 'bloomberg.com', 'reuters.com',
   ],
   'No Gaming': [
-    'store.steampowered.com', 'epicgames.com', 'twitch.tv', 'discord.com',
-    'roblox.com', 'minecraft.net', 'battlenet.com', 'ea.com', 'ubisoft.com',
+    'store.steampowered.com', 'epicgames.com', 'twitch.tv',
+    'roblox.com', 'minecraft.net', 'battlenet.com',
   ],
 };
+
+// ── Helpers ────────────────────────────────────────────────────────────────────
+const normalizeDomain = (raw: string) =>
+  raw.trim().toLowerCase().replace(/^https?:\/\//, '').replace(/^www\./, '').replace(/\/.*$/, '');
+
+const isStudyEvent = (title: string) =>
+  STUDY_KEYWORDS.some(k => title.toLowerCase().includes(k));
+
+const fmtTime = (ms: number) => {
+  const d = new Date(ms);
+  return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+};
+
+const fmtDuration = (ms: number) => {
+  const m = Math.round(ms / 60000);
+  if (m < 60) return `${m}m`;
+  return `${Math.floor(m / 60)}h ${m % 60 ? (m % 60) + 'm' : ''}`.trim();
+};
+
+const minsUntil = (ms: number) => Math.round((ms - Date.now()) / 60000);
 
 // ── Components ─────────────────────────────────────────────────────────────────
 function Ring({ remaining, total, size = 160, color = C.amber, state }: any) {
@@ -75,24 +99,22 @@ function Ring({ remaining, total, size = 160, color = C.amber, state }: any) {
 }
 
 function Chip({ label, type, onRemove }: any) {
-  const colors: any = {
-    blocked: { bg: C.redLo, border: C.red, text: C.red, dot: '●' },
-    allowed: { bg: C.greenLo, border: C.green, text: C.green, dot: '●' },
-    vital: { bg: C.blueLo, border: C.blue, text: C.blue, dot: '★' },
+  const map: any = {
+    blocked: [C.redLo, C.red], allowed: [C.greenLo, C.green], vital: [C.blueLo, C.blue],
   };
-  const c = colors[type] || colors.blocked;
+  const [bg, border] = map[type] || map.blocked;
   return (
-    <TouchableOpacity onPress={onRemove}
-      style={[s.chip, { backgroundColor: c.bg, borderColor: c.border }]}>
-      <Text style={[s.chipTxt, { color: c.text }]}>{c.dot} {label}</Text>
+    <TouchableOpacity onPress={onRemove} style={[s.chip, { backgroundColor: bg, borderColor: border }]}>
+      <Text style={[s.chipTxt, { color: border }]}>{type === 'vital' ? '★' : '●'} {label}</Text>
     </TouchableOpacity>
   );
 }
 
 function TabBar({ active, onChange }: any) {
+  const tabs = ['Focus', 'Calendar', 'History', 'Settings'];
   return (
     <View style={s.tabBar}>
-      {(['Focus', 'History', 'Settings'] as const).map(t => (
+      {tabs.map(t => (
         <TouchableOpacity key={t} style={[s.tab, active === t.toLowerCase() && s.tabActive]}
           onPress={() => onChange(t.toLowerCase())}>
           <Text style={[s.tabTxt, { color: active === t.toLowerCase() ? C.amber : C.dim }]}>
@@ -104,10 +126,64 @@ function TabBar({ active, onChange }: any) {
   );
 }
 
+// ── CalendarEventCard ──────────────────────────────────────────────────────────
+function EventCard({ ev, onStart, onSchedule, scheduled, analyzing }: any) {
+  const mins = minsUntil(ev.startMs);
+  const isPast = mins < 0;
+  const isNow = mins <= 0 && Date.now() < ev.endMs;
+  const study = isStudyEvent(ev.title);
+  const dur = fmtDuration(ev.endMs - ev.startMs);
+
+  return (
+    <View style={[s.card, isNow && { borderColor: C.amber }]}>
+      <View style={{ flexDirection: 'row', alignItems: 'flex-start', gap: 10 }}>
+        <View style={{ flex: 1 }}>
+          <Text style={[s.bodyTxt, { color: C.hi, fontWeight: '600' }]}>{ev.title}</Text>
+          <Text style={[s.mono, { color: C.dim, fontSize: 11, marginTop: 3 }]}>
+            {fmtTime(ev.startMs)} – {fmtTime(ev.endMs)} · {dur}
+            {ev.calendar ? `  ·  ${ev.calendar}` : ''}
+          </Text>
+          {study && (
+            <Text style={[s.mono, { color: C.blue, fontSize: 10, marginTop: 3 }]}>
+              📚 Study session — YouTube Study Mode will be enabled
+            </Text>
+          )}
+        </View>
+        <View style={[s.pill, {
+          borderColor: isNow ? C.amber : isPast ? C.muted : C.blue,
+          backgroundColor: isNow ? C.amberLo : isPast ? 'transparent' : C.blueLo,
+        }]}>
+          <Text style={[s.pillTxt, { color: isNow ? C.amber : isPast ? C.muted : C.blue }]}>
+            {isNow ? 'NOW' : isPast ? 'PAST' : `${mins}m`}
+          </Text>
+        </View>
+      </View>
+
+      {!isPast && (
+        <View style={{ flexDirection: 'row', gap: 8, marginTop: 8 }}>
+          <TouchableOpacity style={[s.btn, { flex: 1, paddingVertical: 10 }]}
+            onPress={() => onStart(ev)}>
+            <Text style={[s.btnTxt, { fontSize: 13 }]}>Start now</Text>
+          </TouchableOpacity>
+          <TouchableOpacity
+            style={[s.btn, { flex: 1, paddingVertical: 10,
+              backgroundColor: scheduled ? C.greenLo : C.surface,
+              borderWidth: 1, borderColor: scheduled ? C.green : C.border }]}
+            onPress={() => onSchedule(ev)}
+            disabled={analyzing}>
+            <Text style={[s.btnTxt, { fontSize: 13, color: scheduled ? C.green : C.dim }]}>
+              {analyzing ? 'Preparing…' : scheduled ? '✓ Scheduled' : 'Auto-start'}
+            </Text>
+          </TouchableOpacity>
+        </View>
+      )}
+    </View>
+  );
+}
+
 // ── Main ───────────────────────────────────────────────────────────────────────
 export default function App() {
-  // Navigation
-  const [activeTab, setActiveTab] = useState<'focus' | 'history' | 'settings'>('focus');
+  const [activeTab, setActiveTab] = useState<'focus' | 'calendar' | 'history' | 'settings'>('focus');
 
   // Goal & analysis
   const [goal, setGoal] = useState('');
@@ -125,8 +201,6 @@ export default function App() {
   const [allowed, setAllowed] = useState<string[]>([]);
   const [extraBlock, setExtraBlock] = useState('');
   const [extraAllow, setExtraAllow] = useState('');
-
-  // Modes
   const [ytStudyMode, setYtStudyMode] = useState(false);
 
   // Vital sites
@@ -151,21 +225,28 @@ export default function App() {
   const [showBreakModal, setShowBreakModal] = useState(false);
   const [blockedDomain, setBlockedDomain] = useState('');
 
+  // Calendar
+  const [calPermission, setCalPermission] = useState(false);
+  const [calEvents, setCalEvents] = useState<any[]>([]);
+  const [calLoading, setCalLoading] = useState(false);
+  const [scheduledEvents, setScheduledEvents] = useState<Record<string, boolean>>({});
+  const [analyzingEvent, setAnalyzingEvent] = useState<string | null>(null);
+
   // History & stats
   const [sessionHistory, setSessionHistory] = useState<any[]>([]);
   const [statSess, setStatSess] = useState(0);
   const [statMin, setStatMin] = useState(0);
   const [statBlkCount, setStatBlkCount] = useState(0);
 
-  // Timer refs — wall-clock based for accuracy when backgrounded
+  // Timer refs — wall-clock based
   const tickerRef = useRef<any>(null);
   const breakTickerRef = useRef<any>(null);
-  const sessionStartMsRef = useRef(0);  // Date.now() at session start
-  const breakStartMsRef = useRef(0);    // Date.now() at break start
+  const sessionStartMsRef = useRef(0);
+  const breakStartMsRef = useRef(0);
   const durRef = useRef(25 * 60);
   const brkDurRef = useRef(5);
   const brkIntervalRef = useRef(25);
-  const lastBreakEndMsRef = useRef(0);  // tracks when to trigger next break
+  const lastBreakEndMsRef = useRef(0);
   const onBreakRef = useRef(false);
   const sessionRef = useRef(false);
   const sessionDomainsRef = useRef<string[]>([]);
@@ -177,8 +258,11 @@ export default function App() {
       const k = await AsyncStorage.getItem('dw_api_key');
       if (k) setApiKey(k);
 
-      const storedVital = await AsyncStorage.getItem('dw_vital');
-      if (storedVital) setVitalSites(JSON.parse(storedVital));
+      const sv = await AsyncStorage.getItem('dw_vital');
+      if (sv) setVitalSites(JSON.parse(sv));
+
+      const sch = await AsyncStorage.getItem('dw_scheduled');
+      if (sch) setScheduledEvents(JSON.parse(sch));
 
       await loadStats();
       await loadHistory();
@@ -189,8 +273,7 @@ export default function App() {
           await AsyncStorage.setItem('dw_admin_asked', '1');
           setTimeout(() => VpnModule.requestDeviceAdmin().catch(() => {}), 1500);
         }
-
-        // Resume persisted session after reboot
+        // Resume persisted session
         try {
           const p = await VpnModule.getPersistedSession();
           if (p?.active && p.remainingSeconds > 60) {
@@ -198,7 +281,7 @@ export default function App() {
             if (domains.length > 0) {
               setBlocked(domains);
               setCurrentGoal(p.goal || '');
-              setAiResult({ goalSummary: p.goal || 'Resumed session', rationale: '', block: domains, allow: [] });
+              setAiResult({ goalSummary: p.goal || 'Resumed', rationale: '', block: domains, allow: [] });
               setDurSecs(p.remainingSeconds);
               setRemaining(p.remainingSeconds);
               durRef.current = p.remainingSeconds;
@@ -207,9 +290,15 @@ export default function App() {
           }
         } catch (_) {}
       }
+
+      // Check calendar permission
+      if (CalendarModule) {
+        const has = await CalendarModule.hasPermission().catch(() => false);
+        setCalPermission(has);
+        if (has) loadCalendarEvents();
+      }
     })();
 
-    // VPN block events from native
     if (vpnEvents) {
       const sub = vpnEvents.addListener('DomainBlocked', ({ domain }: any) => {
         addToLog(domain);
@@ -221,31 +310,174 @@ export default function App() {
     }
   }, []);
 
-  // Sync timer when app comes back from background
+  // AppState — sync timer on resume
   useEffect(() => {
     const sub = AppState.addEventListener('change', state => {
-      if (state === 'active' && sessionRef.current && sessionStartMsRef.current > 0) {
-        if (onBreakRef.current) {
-          // Recalculate break remaining from wall clock
-          const breakElapsed = Math.floor((Date.now() - breakStartMsRef.current) / 1000);
-          const newBreakRem = Math.max(0, brkDurRef.current * 60 - breakElapsed);
-          setBreakRemaining(newBreakRem);
-          if (newBreakRem <= 0) endBreak();
-        } else {
-          // Recalculate session remaining from wall clock
-          const elapsed = Math.floor((Date.now() - sessionStartMsRef.current) / 1000);
-          const newRemaining = Math.max(0, durRef.current - elapsed);
-          setRemaining(newRemaining);
-          if (newRemaining <= 0) completeSession();
+      if (state === 'active') {
+        if (sessionRef.current && sessionStartMsRef.current > 0) {
+          if (onBreakRef.current) {
+            const breakElapsed = Math.floor((Date.now() - breakStartMsRef.current) / 1000);
+            const newBreakRem = Math.max(0, brkDurRef.current * 60 - breakElapsed);
+            setBreakRemaining(newBreakRem);
+            if (newBreakRem <= 0) endBreak();
+          } else {
+            const elapsed = Math.floor((Date.now() - sessionStartMsRef.current) / 1000);
+            const newRem = Math.max(0, durRef.current - elapsed);
+            setRemaining(newRem);
+            if (newRem <= 0) completeSession();
+          }
         }
+        // Refresh calendar events when coming back to app
+        if (calPermission && CalendarModule) loadCalendarEvents();
       }
     });
     return () => sub.remove();
-  }, []);
+  }, [calPermission]);
 
   useEffect(() => { onBreakRef.current = onBreak; }, [onBreak]);
 
-  // ── Analyze ───────────────────────────────────────────────────────────────
+  // ── Calendar ──────────────────────────────────────────────────────────────
+  const requestCalendarPermission = async () => {
+    try {
+      const result = await PermissionsAndroid.request(
+        PermissionsAndroid.PERMISSIONS.READ_CALENDAR,
+        {
+          title: 'Calendar Access',
+          message: 'DeepWork needs your calendar to auto-start focus sessions at the right time.',
+          buttonPositive: 'Allow',
+          buttonNegative: 'Not now',
+        },
+      );
+      const granted = result === PermissionsAndroid.RESULTS.GRANTED;
+      setCalPermission(granted);
+      if (granted) loadCalendarEvents();
+    } catch (_) {}
+  };
+
+  const loadCalendarEvents = async () => {
+    if (!CalendarModule) return;
+    setCalLoading(true);
+    try {
+      const events = await CalendarModule.getUpcomingEvents(24); // next 24 hours
+      setCalEvents(events || []);
+    } catch (_) {}
+    setCalLoading(false);
+  };
+
+  // Build a block list from an event, using AI if key available, else smart preset.
+  const buildBlockListForEvent = async (ev: any): Promise<string[]> => {
+    const study = isStudyEvent(ev.title);
+    let domains: string[] = [
+      ...PRESETS['No Social'],
+      ...PRESETS['No Entertainment'],
+      ...PRESETS['No News'],
+      ...PRESETS['No Gaming'],
+    ];
+    // Remove YouTube if this is a study session
+    if (study) domains = domains.filter(d => !YT_STUDY_DOMAINS.includes(d));
+
+    if (!apiKey) return [...new Set(domains)];
+
+    try {
+      const system = `You are a focus assistant. Given a calendar event title, return domains to BLOCK during the session.
+Be specific to the event — keep tools the person actually needs.
+Return ONLY JSON: {"block":["domain.com",...],"allow":["domain.com",...]}
+No protocol, no www, no markdown. 10-25 block domains, 3-8 allow domains.`;
+
+      const res = await fetch('https://api.anthropic.com/v1/messages', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-api-key': apiKey,
+          'anthropic-version': '2023-06-01',
+          'anthropic-dangerous-allow-browser': 'true',
+        },
+        body: JSON.stringify({
+          model: 'claude-sonnet-4-6', max_tokens: 600, system,
+          messages: [{ role: 'user', content: `Calendar event: "${ev.title}"` }],
+        }),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        const raw = data.content.map((b: any) => b.text || '').join('').replace(/```json|```/g, '').trim();
+        const parsed = JSON.parse(raw);
+        return parsed.block || domains;
+      }
+    } catch (_) {}
+
+    return [...new Set(domains)];
+  };
+
+  // "Start now" — immediately launch session for a calendar event
+  const startEventSession = async (ev: any) => {
+    const durationSecs = Math.round((ev.endMs - ev.startMs) / 1000);
+    const study = isStudyEvent(ev.title);
+
+    setAnalyzingEvent(ev.id);
+    const domains = await buildBlockListForEvent(ev);
+    setAnalyzingEvent(null);
+
+    const finalBlocked = domains.filter(d => !vitalSites.includes(d));
+    const ytEnabled = study;
+
+    setCurrentGoal(ev.title);
+    setBlocked(finalBlocked);
+    setAllowed(ytEnabled ? YT_STUDY_DOMAINS : []);
+    setYtStudyMode(ytEnabled);
+    setAiResult({ goalSummary: ev.title, rationale: study ? 'Study session — YouTube allowed.' : '', block: finalBlocked, allow: [] });
+    setDurSecs(durationSecs);
+    setRemaining(durationSecs);
+    durRef.current = durationSecs;
+    setSelectedDur(Math.round(durationSecs / 60));
+
+    if (VpnModule) {
+      const hasPermission = await VpnModule.checkVpnPermission().catch(() => false);
+      if (!hasPermission) {
+        Alert.alert('VPN Permission Required', 'DeepWork needs VPN permission to block distractions.', [
+          { text: 'Cancel', style: 'cancel' },
+          { text: 'Grant', onPress: async () => {
+            try { await VpnModule.startVpn(finalBlocked); } catch (_) {}
+            startSessionInternal(finalBlocked, durationSecs, ev.title);
+          }},
+        ]);
+        setActiveTab('focus');
+        return;
+      }
+      try { await VpnModule.startVpn(finalBlocked); } catch (_) {}
+    }
+
+    setActiveTab('focus');
+    startSessionInternal(finalBlocked, durationSecs, ev.title);
+  };
+
+  // "Auto-start" — pre-analyze and schedule alarm for event start time
+  const scheduleEventAutoStart = async (ev: any) => {
+    if (!CalendarModule) return;
+
+    setAnalyzingEvent(ev.id);
+    const domains = await buildBlockListForEvent(ev);
+    setAnalyzingEvent(null);
+
+    const finalBlocked = domains.filter(d => !vitalSites.includes(d));
+    const domainsStr = finalBlocked.join(',');
+
+    try {
+      await CalendarModule.scheduleSessionAlarm(
+        ev.id, ev.title, ev.startMs, ev.endMs, domainsStr,
+      );
+      const updated = { ...scheduledEvents, [ev.id]: true };
+      setScheduledEvents(updated);
+      await AsyncStorage.setItem('dw_scheduled', JSON.stringify(updated));
+      Alert.alert(
+        'Auto-start scheduled',
+        `DeepWork will automatically start blocking at ${fmtTime(ev.startMs)} for "${ev.title}".`,
+      );
+    } catch (e: any) {
+      Alert.alert('Error', e.message || 'Could not schedule alarm.');
+    }
+  };
+
+  // ── Analyze (manual / AI) ─────────────────────────────────────────────────
   const analyzeGoal = async () => {
     if (!goal.trim()) { Alert.alert('Add a goal', 'Describe what you want to achieve.'); return; }
     if (!apiKey) { setApiKeyInput(''); setShowApiKeyModal(true); return; }
@@ -253,8 +485,8 @@ export default function App() {
     setCurrentGoal(goal.trim());
 
     const system = `You are a ruthless focus assistant. Given a goal, decide:
-1. BLOCK: every distracting site/app — social, entertainment, news, anime, YouTube (unless study related), gaming, messaging. Be aggressive. 15-30 domains.
-2. ALLOW: only sites that directly help this specific goal. 3-10 domains.
+1. BLOCK: every distracting site — social, entertainment, news, gaming, messaging. 15-30 domains.
+2. ALLOW: only sites that directly help this goal. 3-10 domains.
 Return ONLY valid JSON: {"goalSummary":"...","rationale":"...","block":["domain.com",...],"allow":["domain.com",...]}
 No protocol, no www, no markdown fences.`;
 
@@ -279,12 +511,10 @@ No protocol, no www, no markdown fences.`;
       const data = await res.json();
       const raw = data.content.map((b: any) => b.text || '').join('').replace(/```json|```/g, '').trim();
       const parsed = JSON.parse(raw);
-      setAiResult(parsed);
-      setBlocked(parsed.block || []);
-      setAllowed(parsed.allow || []);
+      setAiResult(parsed); setBlocked(parsed.block || []); setAllowed(parsed.allow || []);
       setManualMode(false);
     } catch (e: any) {
-      Alert.alert('Error', e.message || 'Could not analyze goal. Check your connection.');
+      Alert.alert('Error', e.message || 'Could not analyze goal.');
     }
     setAnalyzing(false);
   };
@@ -292,18 +522,12 @@ No protocol, no www, no markdown fences.`;
   const enableManualMode = () => {
     if (!goal.trim()) { Alert.alert('Add a goal', 'Type your goal first.'); return; }
     setCurrentGoal(goal.trim());
-    setAiResult({ goalSummary: goal.trim(), rationale: 'Manually curated block list.', block: [], allow: [] });
-    setBlocked([]);
-    setAllowed([]);
-    setManualMode(true);
+    setAiResult({ goalSummary: goal.trim(), rationale: '', block: [], allow: [] });
+    setBlocked([]); setAllowed([]); setManualMode(true);
   };
 
-  const applyPreset = (name: string) => {
-    const domains = PRESETS[name] || [];
-    setBlocked(b => [...new Set([...b, ...domains])]);
-  };
+  const applyPreset = (name: string) => setBlocked(b => [...new Set([...b, ...(PRESETS[name] || [])])]);
 
-  // ── YouTube Study Mode ─────────────────────────────────────────────────────
   const toggleYtStudy = (enable: boolean) => {
     setYtStudyMode(enable);
     if (enable) {
@@ -317,43 +541,31 @@ No protocol, no www, no markdown fences.`;
   // ── Session ───────────────────────────────────────────────────────────────
   const startSession = async () => {
     if (blocked.length === 0) { Alert.alert('Nothing to block', 'Add sites to block first.'); return; }
-
     const finalBlocked = blocked.filter(d => !vitalSites.includes(d));
 
     if (VpnModule) {
-      const hasPermission = await VpnModule.checkVpnPermission();
+      const hasPermission = await VpnModule.checkVpnPermission().catch(() => false);
       if (!hasPermission) {
-        Alert.alert('VPN Permission Required', 'DeepWork needs VPN permission to block distractions system-wide.', [
+        Alert.alert('VPN Permission Required', 'DeepWork needs VPN permission.', [
           { text: 'Cancel', style: 'cancel' },
-          {
-            text: 'Grant', onPress: async () => {
-              try {
-                await VpnModule.startVpn(finalBlocked);
-                startSessionInternal(finalBlocked, durRef.current, currentGoal);
-              } catch (_) {}
-            },
-          },
+          { text: 'Grant', onPress: async () => {
+            try { await VpnModule.startVpn(finalBlocked); } catch (_) {}
+            startSessionInternal(finalBlocked, durRef.current, currentGoal);
+          }},
         ]);
         return;
       }
       try { await VpnModule.startVpn(finalBlocked); } catch (e) { console.log('VPN error:', e); }
     }
-
     startSessionInternal(finalBlocked, durRef.current, currentGoal);
   };
 
   const startSessionInternal = (domains: string[], secs: number, g: string) => {
     setSessionActive(true); sessionRef.current = true;
-    setRemaining(secs);
-    setOnBreak(false); onBreakRef.current = false;
-    setBlockLog([]);
-
-    // Store refs for cross-closure access
+    setRemaining(secs); setOnBreak(false); onBreakRef.current = false; setBlockLog([]);
     durRef.current = secs;
     sessionDomainsRef.current = domains;
     sessionGoalRef.current = g;
-
-    // Wall-clock start time — accurate even when app is backgrounded
     sessionStartMsRef.current = Date.now();
     lastBreakEndMsRef.current = Date.now();
 
@@ -364,55 +576,40 @@ No protocol, no www, no markdown fences.`;
 
     tickerRef.current = setInterval(() => {
       if (onBreakRef.current) return;
-
       const elapsed = Math.floor((Date.now() - sessionStartMsRef.current) / 1000);
-      const newRemaining = Math.max(0, secs - elapsed);
-      setRemaining(newRemaining);
+      const newRem = Math.max(0, secs - elapsed);
+      setRemaining(newRem);
 
-      // Update notification every 60s
-      if (elapsed % 60 === 0 && VpnModule) {
-        VpnModule.updateTimer(newRemaining).catch(() => {});
-      }
-      // Persist every 30s for boot recovery
-      if (elapsed % 30 === 0 && VpnModule) {
-        VpnModule.saveSessionState(domains, newRemaining, g).catch(() => {});
-      }
+      if (elapsed % 60 === 0 && VpnModule) VpnModule.updateTimer(newRem).catch(() => {});
+      if (elapsed % 30 === 0 && VpnModule) VpnModule.saveSessionState(domains, newRem, g).catch(() => {});
 
-      // Break trigger: X minutes after last break ended (or session start)
-      const brkIntervalMs = brkIntervalRef.current * 60 * 1000;
-      if (brkIntervalRef.current > 0 && brkIntervalMs > 0) {
-        const timeSinceLastBreak = Date.now() - lastBreakEndMsRef.current;
-        const secsUntilBrk = Math.max(0, Math.ceil((brkIntervalMs - timeSinceLastBreak) / 1000));
-        setSecsUntilBreak(secsUntilBrk);
-        if (secsUntilBrk <= 0 && newRemaining > 0) {
-          triggerBreak();
-          return;
-        }
+      const brkMs = brkIntervalRef.current * 60 * 1000;
+      if (brkIntervalRef.current > 0 && brkMs > 0) {
+        const sinceBreak = Date.now() - lastBreakEndMsRef.current;
+        const sUntilBrk = Math.max(0, Math.ceil((brkMs - sinceBreak) / 1000));
+        setSecsUntilBreak(sUntilBrk);
+        if (sUntilBrk <= 0 && newRem > 0) { triggerBreak(); return; }
       }
-
-      if (newRemaining <= 0) completeSession();
+      if (newRem <= 0) completeSession();
     }, 1000);
   };
 
   const triggerBreak = () => {
     setOnBreak(true); onBreakRef.current = true;
     breakStartMsRef.current = Date.now();
-    const brkSecs = brkDurRef.current * 60;
-    setBreakRemaining(brkSecs);
+    setBreakRemaining(brkDurRef.current * 60);
     setShowBreakModal(true);
-
     breakTickerRef.current = setInterval(() => {
-      const breakElapsed = Math.floor((Date.now() - breakStartMsRef.current) / 1000);
-      const newBreakRem = Math.max(0, brkDurRef.current * 60 - breakElapsed);
-      setBreakRemaining(newBreakRem);
-      if (newBreakRem <= 0) endBreak();
+      const elapsed = Math.floor((Date.now() - breakStartMsRef.current) / 1000);
+      const rem = Math.max(0, brkDurRef.current * 60 - elapsed);
+      setBreakRemaining(rem);
+      if (rem <= 0) endBreak();
     }, 1000);
   };
 
   const endBreak = () => {
     clearInterval(breakTickerRef.current);
     lastBreakEndMsRef.current = Date.now();
-    // Advance sessionStartMs to exclude break time (keeps wall-clock accurate)
     sessionStartMsRef.current += brkDurRef.current * 60 * 1000;
     setOnBreak(false); onBreakRef.current = false;
     setShowBreakModal(false);
@@ -421,7 +618,6 @@ No protocol, no www, no markdown fences.`;
   const completeSession = async () => {
     clearInterval(tickerRef.current);
     setSessionActive(false); sessionRef.current = false;
-
     const domains = sessionDomainsRef.current;
     const g = sessionGoalRef.current;
     const mins = Math.round(durRef.current / 60);
@@ -431,88 +627,54 @@ No protocol, no www, no markdown fences.`;
       await VpnModule.clearSessionState().catch(() => {});
     }
 
-    const newSess = statSess + 1;
-    const newMin = statMin + mins;
-    setStatSess(newSess);
-    setStatMin(newMin);
+    const newSess = statSess + 1, newMin = statMin + mins;
+    setStatSess(newSess); setStatMin(newMin);
     await AsyncStorage.setItem('dw_sess', String(newSess));
     await AsyncStorage.setItem('dw_min', String(newMin));
 
-    const entry = {
-      id: Date.now(),
-      goal: g,
-      minutes: mins,
-      blockedCount: domains.length,
-      date: new Date().toLocaleDateString(),
-      time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-    };
-    const newHistory = [entry, ...sessionHistory].slice(0, 50);
-    setSessionHistory(newHistory);
-    await AsyncStorage.setItem('dw_history', JSON.stringify(newHistory));
+    const entry = { id: Date.now(), goal: g, minutes: mins, blockedCount: domains.length,
+      date: new Date().toLocaleDateString(), time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) };
+    const newHist = [entry, ...sessionHistory].slice(0, 50);
+    setSessionHistory(newHist);
+    await AsyncStorage.setItem('dw_history', JSON.stringify(newHist));
 
-    Alert.alert('Session Complete!', `${mins} minutes of deep work. Outstanding.`, [
+    Alert.alert('Session Complete!', `${mins} min of deep work. Well done.`, [
       { text: 'Done' },
-      {
-        text: 'Go again', onPress: () => {
-          setAiResult(null); setGoal(''); setBlocked([]); setAllowed([]);
-          setManualMode(false); setYtStudyMode(false);
-        },
-      },
+      { text: 'Go again', onPress: resetFocus },
     ]);
+    resetFocus();
+  };
+
+  const resetFocus = () => {
     sessionStartMsRef.current = 0;
     setAiResult(null); setGoal(''); setBlocked([]); setAllowed([]);
     setManualMode(false); setYtStudyMode(false);
   };
 
-  // ── Log & stats ───────────────────────────────────────────────────────────
+  // ── Stats ─────────────────────────────────────────────────────────────────
   const addToLog = (domain: string) => {
     const time = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
     setBlockLog(l => [{ domain, time, id: Date.now() }, ...l].slice(0, 30));
     setStatBlkCount(n => { const v = n + 1; AsyncStorage.setItem('dw_blk', String(v)); return v; });
   };
-
   const loadStats = async () => {
-    const [s, m, b] = await Promise.all([
-      AsyncStorage.getItem('dw_sess'), AsyncStorage.getItem('dw_min'), AsyncStorage.getItem('dw_blk'),
-    ]);
+    const [s, m, b] = await Promise.all([AsyncStorage.getItem('dw_sess'), AsyncStorage.getItem('dw_min'), AsyncStorage.getItem('dw_blk')]);
     setStatSess(+s! || 0); setStatMin(+m! || 0); setStatBlkCount(+b! || 0);
   };
-
-  const loadHistory = async () => {
-    const raw = await AsyncStorage.getItem('dw_history');
-    if (raw) setSessionHistory(JSON.parse(raw));
-  };
-
-  const saveVitalSites = async (sites: string[]) => {
-    setVitalSites(sites);
-    await AsyncStorage.setItem('dw_vital', JSON.stringify(sites));
-  };
-
-  const normalizeDomain = (raw: string) =>
-    raw.trim().toLowerCase().replace(/^https?:\/\//, '').replace(/^www\./, '').replace(/\/.*$/, '');
+  const loadHistory = async () => { const r = await AsyncStorage.getItem('dw_history'); if (r) setSessionHistory(JSON.parse(r)); };
+  const saveVitalSites = async (sites: string[]) => { setVitalSites(sites); await AsyncStorage.setItem('dw_vital', JSON.stringify(sites)); };
 
   // ── Derived ───────────────────────────────────────────────────────────────
-  const ringColor = onBreak ? C.blue : (remaining <= 0 ? C.green : C.amber);
+  const ringColor = onBreak ? C.blue : remaining <= 0 ? C.green : C.amber;
   const ringState = !sessionActive ? 'waiting' : onBreak ? 'break' : remaining <= 0 ? 'done' : 'focusing';
-
-  const durOptions = [
-    { label: '25m', val: 25 }, { label: '45m', val: 45 },
-    { label: '1h', val: 60 }, { label: '90m', val: 90 }, { label: '2h', val: 120 },
-  ];
-  const brkIntervalOptions = [
-    { label: '20m', val: 20 }, { label: '25m', val: 25 },
-    { label: '30m', val: 30 }, { label: '45m', val: 45 }, { label: 'None', val: 0 },
-  ];
-  const brkDurOptions = [
-    { label: '3m', val: 3 }, { label: '5m', val: 5 },
-    { label: '10m', val: 10 }, { label: '15m', val: 15 },
-  ];
+  const durOptions = [{ label: '25m', val: 25 }, { label: '45m', val: 45 }, { label: '1h', val: 60 }, { label: '90m', val: 90 }, { label: '2h', val: 120 }];
+  const brkIntervalOpts = [{ label: '20m', val: 20 }, { label: '25m', val: 25 }, { label: '30m', val: 30 }, { label: '45m', val: 45 }, { label: 'None', val: 0 }];
+  const brkDurOpts = [{ label: '3m', val: 3 }, { label: '5m', val: 5 }, { label: '10m', val: 10 }, { label: '15m', val: 15 }];
 
   // ── Render ────────────────────────────────────────────────────────────────
   return (
     <View style={s.root}>
       <StatusBar barStyle="light-content" backgroundColor={C.surface} />
-
       <View style={s.header}>
         <Text style={s.logo}>Deep<Text style={{ color: C.amber, fontStyle: 'italic' }}>Work</Text></Text>
         {sessionActive && (
@@ -521,18 +683,15 @@ No protocol, no www, no markdown fences.`;
           </View>
         )}
       </View>
-
       {!sessionActive && <TabBar active={activeTab} onChange={setActiveTab} />}
 
       {/* ── FOCUS TAB ─────────────────────────────────────────────────────── */}
       {(activeTab === 'focus' || sessionActive) && (
         <ScrollView style={s.scroll} contentContainerStyle={s.scrollContent} showsVerticalScrollIndicator={false}>
-
           <View style={s.ringWrap}>
             <Ring remaining={remaining} total={durSecs} color={ringColor} state={ringState} />
           </View>
 
-          {/* Active session goal + next break */}
           {sessionActive && currentGoal ? (
             <View style={s.card}>
               <Text style={s.cardLabel}>CURRENT GOAL</Text>
@@ -548,7 +707,6 @@ No protocol, no www, no markdown fences.`;
             </View>
           ) : null}
 
-          {/* Block log during session */}
           {sessionActive && blockLog.length > 0 && (
             <View style={s.card}>
               <Text style={s.cardLabel}>BLOCK LOG</Text>
@@ -561,18 +719,12 @@ No protocol, no www, no markdown fences.`;
             </View>
           )}
 
-          {/* Goal input */}
           {!sessionActive && (
             <>
               <Text style={s.sectionLabel}>WHAT'S YOUR GOAL?</Text>
-              <TextInput
-                style={s.textarea}
-                multiline
-                placeholder="e.g. Study for my biology exam, finish my React project…"
-                placeholderTextColor={C.muted}
-                value={goal}
-                onChangeText={setGoal}
-              />
+              <TextInput style={s.textarea} multiline
+                placeholder="e.g. Study for biology exam, finish React project…"
+                placeholderTextColor={C.muted} value={goal} onChangeText={setGoal} />
               <View style={{ flexDirection: 'row', gap: 8 }}>
                 <TouchableOpacity style={[s.btn, { flex: 1 }, analyzing && s.btnDisabled]}
                   onPress={analyzeGoal} disabled={analyzing}>
@@ -583,53 +735,39 @@ No protocol, no www, no markdown fences.`;
                   <Text style={[s.btnTxt, { color: C.text }]}>Build manually</Text>
                 </TouchableOpacity>
               </View>
-              {analyzing && (
-                <Text style={[s.mono, { color: C.dim, textAlign: 'center', marginTop: 8, fontStyle: 'italic' }]}>
-                  AI is deciding what to eliminate…
-                </Text>
-              )}
             </>
           )}
 
-          {/* Block list editor */}
           {aiResult && !sessionActive && (
             <View style={s.card}>
               <Text style={s.aiTitle}>{aiResult.goalSummary}</Text>
-              {!!aiResult.rationale && !manualMode && (
-                <Text style={[s.bodyTxt, { borderLeftWidth: 2, borderLeftColor: C.amber, paddingLeft: 12 }]}>
-                  {aiResult.rationale}
-                </Text>
-              )}
+              {!!aiResult.rationale && <Text style={[s.bodyTxt, { borderLeftWidth: 2, borderLeftColor: C.amber, paddingLeft: 12 }]}>{aiResult.rationale}</Text>}
 
-              {/* YouTube Study Mode toggle */}
-              <TouchableOpacity
-                style={[s.toggleRow, ytStudyMode && { borderColor: C.blue, backgroundColor: C.blueLo }]}
+              <TouchableOpacity style={[s.toggleRow, ytStudyMode && { borderColor: C.blue, backgroundColor: C.blueLo }]}
                 onPress={() => toggleYtStudy(!ytStudyMode)}>
                 <Text style={[s.toggleLabel, { color: ytStudyMode ? C.blue : C.dim }]}>
                   ▶  YouTube Study Mode {ytStudyMode ? 'ON' : 'OFF'}
                 </Text>
                 <Text style={[s.mono, { fontSize: 10, color: ytStudyMode ? C.blue : C.muted, marginTop: 2 }]}>
-                  {ytStudyMode ? 'YouTube allowed for study purposes' : 'Blocks YouTube entirely'}
+                  {ytStudyMode ? 'YouTube allowed for studying' : 'YouTube blocked entirely'}
                 </Text>
               </TouchableOpacity>
 
-              {/* Quick preset buttons */}
               <Text style={[s.cardLabel, { marginTop: 4 }]}>QUICK ADD</Text>
               <ScrollView horizontal showsHorizontalScrollIndicator={false}>
                 <View style={{ flexDirection: 'row', gap: 7 }}>
-                  {Object.keys(PRESETS).map(name => (
-                    <TouchableOpacity key={name} style={s.presetBtn} onPress={() => applyPreset(name)}>
-                      <Text style={s.presetTxt}>+ {name}</Text>
+                  {Object.keys(PRESETS).map(n => (
+                    <TouchableOpacity key={n} style={s.presetBtn} onPress={() => applyPreset(n)}>
+                      <Text style={s.presetTxt}>+ {n}</Text>
                     </TouchableOpacity>
                   ))}
                 </View>
               </ScrollView>
 
-              {/* Blocked list */}
               <Text style={s.cardLabel}>BLOCKED — tap to remove</Text>
               <View style={s.chipRow}>
                 {blocked.length === 0
-                  ? <Text style={[s.mono, { color: C.muted, fontSize: 11 }]}>None — add below or use Quick Add</Text>
+                  ? <Text style={[s.mono, { color: C.muted, fontSize: 11 }]}>None yet</Text>
                   : blocked.map(d => <Chip key={d} label={d} type="blocked" onRemove={() => setBlocked(b => b.filter(x => x !== d))} />)}
               </View>
               <View style={s.addRow}>
@@ -637,12 +775,11 @@ No protocol, no www, no markdown fences.`;
                   value={extraBlock} onChangeText={setExtraBlock} autoCapitalize="none" />
                 <TouchableOpacity style={s.addBtnRed} onPress={() => {
                   const v = normalizeDomain(extraBlock);
-                  if (v && v.includes('.')) { setBlocked(b => [...new Set([...b, v])]); setExtraBlock(''); }
+                  if (v?.includes('.')) { setBlocked(b => [...new Set([...b, v])]); setExtraBlock(''); }
                 }}><Text style={{ color: C.red, fontWeight: '600' }}>+ Block</Text></TouchableOpacity>
               </View>
 
-              {/* Allowed list */}
-              <Text style={[s.cardLabel, { marginTop: 10 }]}>ALLOWED — helps your goal</Text>
+              <Text style={[s.cardLabel, { marginTop: 10 }]}>ALLOWED</Text>
               <View style={s.chipRow}>
                 {allowed.length === 0
                   ? <Text style={[s.mono, { color: C.muted, fontSize: 11 }]}>None</Text>
@@ -653,18 +790,17 @@ No protocol, no www, no markdown fences.`;
                   value={extraAllow} onChangeText={setExtraAllow} autoCapitalize="none" />
                 <TouchableOpacity style={s.addBtnGreen} onPress={() => {
                   const v = normalizeDomain(extraAllow);
-                  if (v && v.includes('.')) { setAllowed(a => [...new Set([...a, v])]); setExtraAllow(''); }
+                  if (v?.includes('.')) { setAllowed(a => [...new Set([...a, v])]); setExtraAllow(''); }
                 }}><Text style={{ color: C.green, fontWeight: '600' }}>+ Allow</Text></TouchableOpacity>
               </View>
             </View>
           )}
 
-          {/* Session configuration */}
           {aiResult && !sessionActive && (
             <View style={s.card}>
               <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
                 <Text style={[s.bodyTxt, { color: C.hi, fontWeight: '600' }]}>Configure session</Text>
-                <Text style={s.mono}>{blocked.length} blocked · {vitalSites.length} vital</Text>
+                <Text style={s.mono}>{blocked.length} blocked</Text>
               </View>
 
               <Text style={[s.cardLabel, { marginTop: 12 }]}>SESSION LENGTH</Text>
@@ -680,7 +816,7 @@ No protocol, no www, no markdown fences.`;
               <Text style={[s.cardLabel, { marginTop: 12 }]}>BREAK EVERY</Text>
               <ScrollView horizontal showsHorizontalScrollIndicator={false}>
                 <View style={s.chipRow}>
-                  {brkIntervalOptions.map(o => (
+                  {brkIntervalOpts.map(o => (
                     <TouchableOpacity key={o.val} style={[s.durChip, brkInterval === o.val && s.durChipSel]}
                       onPress={() => { setBrkInterval(o.val); brkIntervalRef.current = o.val; }}>
                       <Text style={[s.durChipTxt, { color: brkInterval === o.val ? C.amber : C.dim }]}>{o.label}</Text>
@@ -693,7 +829,7 @@ No protocol, no www, no markdown fences.`;
                 <>
                   <Text style={[s.cardLabel, { marginTop: 10 }]}>BREAK DURATION</Text>
                   <View style={s.chipRow}>
-                    {brkDurOptions.map(o => (
+                    {brkDurOpts.map(o => (
                       <TouchableOpacity key={o.val} style={[s.durChip, brkDur === o.val && s.durChipSel]}
                         onPress={() => { setBrkDur(o.val); brkDurRef.current = o.val; }}>
                         <Text style={[s.durChipTxt, { color: brkDur === o.val ? C.amber : C.dim }]}>{o.label}</Text>
@@ -712,7 +848,6 @@ No protocol, no www, no markdown fences.`;
             </View>
           )}
 
-          {/* Lifetime stats */}
           {!sessionActive && (
             <View style={s.statsRow}>
               {([['Sessions', statSess], ['Min focused', statMin], ['Blocked', statBlkCount]] as [string, number][]).map(([lbl, val]) => (
@@ -726,6 +861,59 @@ No protocol, no www, no markdown fences.`;
         </ScrollView>
       )}
 
+      {/* ── CALENDAR TAB ──────────────────────────────────────────────────── */}
+      {activeTab === 'calendar' && !sessionActive && (
+        <ScrollView style={s.scroll} contentContainerStyle={s.scrollContent}>
+          {!calPermission ? (
+            <View style={[s.card, { alignItems: 'center', paddingVertical: 32, gap: 16 }]}>
+              <Text style={{ fontSize: 40 }}>📅</Text>
+              <Text style={[s.aiTitle, { textAlign: 'center' }]}>Calendar Integration</Text>
+              <Text style={[s.bodyTxt, { textAlign: 'center', maxWidth: 280 }]}>
+                Grant calendar access and DeepWork will auto-start a focus session whenever one of your events begins.
+              </Text>
+              <TouchableOpacity style={s.btn} onPress={requestCalendarPermission}>
+                <Text style={s.btnTxt}>Grant Calendar Access</Text>
+              </TouchableOpacity>
+            </View>
+          ) : (
+            <>
+              <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 4 }}>
+                <Text style={s.sectionLabel}>NEXT 24 HOURS</Text>
+                <TouchableOpacity onPress={loadCalendarEvents}>
+                  <Text style={[s.mono, { color: C.amber, fontSize: 11 }]}>Refresh</Text>
+                </TouchableOpacity>
+              </View>
+
+              {calLoading ? (
+                <Text style={[s.mono, { color: C.dim, textAlign: 'center', paddingVertical: 20 }]}>Loading events…</Text>
+              ) : calEvents.length === 0 ? (
+                <View style={[s.card, { alignItems: 'center', paddingVertical: 24 }]}>
+                  <Text style={[s.mono, { color: C.dim }]}>No events in the next 24 hours.</Text>
+                </View>
+              ) : (
+                calEvents.map(ev => (
+                  <EventCard key={ev.id} ev={ev}
+                    onStart={startEventSession}
+                    onSchedule={scheduleEventAutoStart}
+                    scheduled={!!scheduledEvents[ev.id]}
+                    analyzing={analyzingEvent === ev.id} />
+                ))
+              )}
+
+              <View style={[s.card, { marginTop: 8 }]}>
+                <Text style={[s.bodyTxt, { color: C.hi, fontWeight: '600' }]}>How it works</Text>
+                <Text style={[s.bodyTxt, { color: C.dim }]}>
+                  <Text style={{ color: C.text }}>Start now</Text> — immediately starts a session with an AI-generated block list tailored to the event.{'\n\n'}
+                  <Text style={{ color: C.text }}>Auto-start</Text> — pre-analyzes the event and schedules an exact alarm. At the event start time the VPN activates automatically, even if the app is closed.{'\n\n'}
+                  <Text style={{ color: C.blue }}>📚 Study events</Text> — YouTube Study Mode turns on automatically so students can still access educational content.{'\n\n'}
+                  <Text style={{ color: C.green }}>Phone calls</Text> — always available. VPN blocks internet domains only; cellular calls are unaffected.
+                </Text>
+              </View>
+            </>
+          )}
+        </ScrollView>
+      )}
+
       {/* ── HISTORY TAB ───────────────────────────────────────────────────── */}
       {activeTab === 'history' && !sessionActive && (
         <ScrollView style={s.scroll} contentContainerStyle={s.scrollContent}>
@@ -733,31 +921,27 @@ No protocol, no www, no markdown fences.`;
           {sessionHistory.length === 0 ? (
             <View style={[s.card, { alignItems: 'center', paddingVertical: 32 }]}>
               <Text style={[s.mono, { color: C.dim }]}>No sessions yet.</Text>
-              <Text style={[s.mono, { color: C.muted, fontSize: 11, marginTop: 6 }]}>Complete a session to see it here.</Text>
             </View>
-          ) : (
-            sessionHistory.map(h => (
-              <View key={h.id} style={s.histCard}>
-                <View style={{ flexDirection: 'row', alignItems: 'flex-start', gap: 10 }}>
-                  <View style={{ flex: 1 }}>
-                    <Text style={[s.bodyTxt, { color: C.hi, fontWeight: '600' }]} numberOfLines={2}>{h.goal}</Text>
-                    <Text style={[s.mono, { color: C.dim, fontSize: 11, marginTop: 4 }]}>{h.date} · {h.time}</Text>
-                  </View>
-                  <View style={{ alignItems: 'flex-end', gap: 4 }}>
-                    <Text style={[s.mono, { color: C.amber, fontSize: 14 }]}>{h.minutes}m</Text>
-                    <Text style={[s.mono, { color: C.red, fontSize: 11 }]}>{h.blockedCount} blocked</Text>
-                  </View>
+          ) : sessionHistory.map(h => (
+            <View key={h.id} style={s.histCard}>
+              <View style={{ flexDirection: 'row', alignItems: 'flex-start', gap: 10 }}>
+                <View style={{ flex: 1 }}>
+                  <Text style={[s.bodyTxt, { color: C.hi, fontWeight: '600' }]} numberOfLines={2}>{h.goal}</Text>
+                  <Text style={[s.mono, { color: C.dim, fontSize: 11, marginTop: 4 }]}>{h.date} · {h.time}</Text>
+                </View>
+                <View style={{ alignItems: 'flex-end', gap: 4 }}>
+                  <Text style={[s.mono, { color: C.amber, fontSize: 14 }]}>{h.minutes}m</Text>
+                  <Text style={[s.mono, { color: C.red, fontSize: 11 }]}>{h.blockedCount} blocked</Text>
                 </View>
               </View>
-            ))
-          )}
+            </View>
+          ))}
         </ScrollView>
       )}
 
       {/* ── SETTINGS TAB ──────────────────────────────────────────────────── */}
       {activeTab === 'settings' && !sessionActive && (
         <ScrollView style={s.scroll} contentContainerStyle={s.scrollContent}>
-
           <Text style={s.sectionLabel}>API KEY</Text>
           <View style={s.card}>
             <Text style={[s.bodyTxt, { color: C.hi }]}>Anthropic API Key</Text>
@@ -771,26 +955,22 @@ No protocol, no www, no markdown fences.`;
 
           <Text style={[s.sectionLabel, { marginTop: 16 }]}>VITAL SITES</Text>
           <View style={s.card}>
-            <Text style={[s.bodyTxt, { color: C.dim, marginBottom: 8 }]}>
-              Always allowed, even during a session. Tap to remove.
+            <Text style={[s.bodyTxt, { color: C.dim, marginBottom: 4 }]}>
+              Always allowed during any session, including calendar auto-starts.
+            </Text>
+            <Text style={[s.mono, { color: C.blue, fontSize: 11, marginBottom: 8 }]}>
+              Phone calls are always safe — VPN only blocks internet domains, not cellular.
             </Text>
             <View style={s.chipRow}>
-              {vitalSites.map(d => (
-                <Chip key={d} label={d} type="vital"
-                  onRemove={() => saveVitalSites(vitalSites.filter(x => x !== d))} />
-              ))}
+              {vitalSites.map(d => <Chip key={d} label={d} type="vital" onRemove={() => saveVitalSites(vitalSites.filter(x => x !== d))} />)}
             </View>
             <View style={[s.addRow, { marginTop: 10 }]}>
               <TextInput style={s.addInput} placeholder="Add vital site…" placeholderTextColor={C.muted}
                 value={vitalInput} onChangeText={setVitalInput} autoCapitalize="none" />
-              <TouchableOpacity
-                style={[s.addBtnGreen, { borderColor: C.blue, backgroundColor: C.blueLo }]}
+              <TouchableOpacity style={[s.addBtnGreen, { borderColor: C.blue, backgroundColor: C.blueLo }]}
                 onPress={() => {
                   const v = normalizeDomain(vitalInput);
-                  if (v && v.includes('.') && !vitalSites.includes(v)) {
-                    saveVitalSites([...vitalSites, v]);
-                    setVitalInput('');
-                  }
+                  if (v?.includes('.') && !vitalSites.includes(v)) { saveVitalSites([...vitalSites, v]); setVitalInput(''); }
                 }}>
                 <Text style={{ color: C.blue, fontWeight: '600' }}>+ Add</Text>
               </TouchableOpacity>
@@ -819,36 +999,27 @@ No protocol, no www, no markdown fences.`;
             ))}
           </View>
           <TouchableOpacity style={[s.card, { alignItems: 'center', marginTop: 0 }]}
-            onPress={() => Alert.alert('Reset stats?', 'This clears all session stats and history.', [
+            onPress={() => Alert.alert('Reset stats?', 'Clears all stats and history.', [
               { text: 'Cancel' },
-              {
-                text: 'Reset', style: 'destructive', onPress: async () => {
-                  await AsyncStorage.multiRemove(['dw_sess', 'dw_min', 'dw_blk', 'dw_history']);
-                  setStatSess(0); setStatMin(0); setStatBlkCount(0); setSessionHistory([]);
-                },
-              },
+              { text: 'Reset', style: 'destructive', onPress: async () => {
+                await AsyncStorage.multiRemove(['dw_sess', 'dw_min', 'dw_blk', 'dw_history']);
+                setStatSess(0); setStatMin(0); setStatBlkCount(0); setSessionHistory([]);
+              }},
             ])}>
             <Text style={[s.mono, { color: C.red, fontSize: 12 }]}>Reset all stats &amp; history</Text>
           </TouchableOpacity>
-
         </ScrollView>
       )}
 
-      {/* ── API Key Modal ──────────────────────────────────────────────────── */}
+      {/* ── Modals ────────────────────────────────────────────────────────── */}
       <Modal visible={showApiKeyModal} transparent animationType="fade">
         <View style={s.modalBg}>
           <View style={[s.modalCard, { gap: 14 }]}>
             <Text style={s.modalTitle}>API Key</Text>
-            <TextInput
-              style={[s.textarea, { minHeight: 0 }]}
-              placeholder="sk-ant-api03-…"
-              placeholderTextColor={C.muted}
-              value={apiKeyInput}
-              onChangeText={setApiKeyInput}
-              autoCapitalize="none"
-              autoCorrect={false}
-              secureTextEntry
-            />
+            <TextInput style={[s.textarea, { minHeight: 0 }]}
+              placeholder="sk-ant-api03-…" placeholderTextColor={C.muted}
+              value={apiKeyInput} onChangeText={setApiKeyInput}
+              autoCapitalize="none" autoCorrect={false} secureTextEntry />
             <Text style={[s.mono, { color: C.dim, fontSize: 10, textAlign: 'center' }]}>
               console.anthropic.com · stays on this device
             </Text>
@@ -861,17 +1032,13 @@ No protocol, no www, no markdown fences.`;
                 const k = apiKeyInput.trim();
                 if (!k) return;
                 await AsyncStorage.setItem('dw_api_key', k);
-                setApiKey(k);
-                setShowApiKeyModal(false);
+                setApiKey(k); setShowApiKeyModal(false);
               }}>
                 <Text style={s.btnTxt}>Save</Text>
               </TouchableOpacity>
             </View>
             {apiKey ? (
-              <TouchableOpacity onPress={async () => {
-                await AsyncStorage.removeItem('dw_api_key');
-                setApiKey(''); setApiKeyInput(''); setShowApiKeyModal(false);
-              }}>
+              <TouchableOpacity onPress={async () => { await AsyncStorage.removeItem('dw_api_key'); setApiKey(''); setShowApiKeyModal(false); }}>
                 <Text style={[s.mono, { color: C.red, fontSize: 11, textAlign: 'center' }]}>Remove key</Text>
               </TouchableOpacity>
             ) : null}
@@ -879,32 +1046,24 @@ No protocol, no www, no markdown fences.`;
         </View>
       </Modal>
 
-      {/* ── Block notification ────────────────────────────────────────────── */}
       <Modal visible={showBlockModal} transparent animationType="fade">
         <View style={s.modalBg}>
           <View style={s.modalCard}>
             <Text style={{ fontSize: 44 }}>🚫</Text>
             <Text style={s.modalTitle}>Blocked</Text>
-            <View style={s.domainBadge}>
-              <Text style={[s.mono, { color: C.red }]}>{blockedDomain}</Text>
-            </View>
-            <Text style={[s.bodyTxt, { textAlign: 'center', maxWidth: 280 }]}>
-              You're supposed to be: "{currentGoal}"
-            </Text>
+            <View style={s.domainBadge}><Text style={[s.mono, { color: C.red }]}>{blockedDomain}</Text></View>
+            <Text style={[s.bodyTxt, { textAlign: 'center', maxWidth: 280 }]}>You're supposed to be: "{currentGoal}"</Text>
             <Text style={[s.mono, { color: C.dim, fontSize: 11, marginTop: 4 }]}>Closes automatically</Text>
           </View>
         </View>
       </Modal>
 
-      {/* ── Break Modal ───────────────────────────────────────────────────── */}
       <Modal visible={showBreakModal} transparent animationType="fade">
         <View style={[s.modalBg, { backgroundColor: 'rgba(8,10,20,0.98)' }]}>
           <View style={[s.modalCard, { gap: 16 }]}>
             <Text style={{ fontSize: 40 }}>🌿</Text>
             <Text style={s.modalTitle}>Break time</Text>
-            <Text style={[s.bodyTxt, { textAlign: 'center', maxWidth: 280 }]}>
-              Step away. Stretch, breathe, hydrate.
-            </Text>
+            <Text style={[s.bodyTxt, { textAlign: 'center', maxWidth: 280 }]}>Step away. Stretch, breathe, hydrate.</Text>
             <Ring remaining={breakRemaining} total={brkDur * 60} size={120} color={C.blue} state="rest" />
             <Text style={[s.mono, { color: C.dim, fontSize: 11 }]}>Session resumes automatically.</Text>
           </View>
@@ -924,7 +1083,7 @@ const s = StyleSheet.create({
   tabBar: { flexDirection: 'row', backgroundColor: C.surface, borderBottomWidth: 1, borderBottomColor: C.border },
   tab: { flex: 1, paddingVertical: 12, alignItems: 'center' },
   tabActive: { borderBottomWidth: 2, borderBottomColor: C.amber },
-  tabTxt: { fontFamily: MONO, fontSize: 11, letterSpacing: 1 },
+  tabTxt: { fontFamily: MONO, fontSize: 10, letterSpacing: 0.8 },
   scroll: { flex: 1 },
   scrollContent: { padding: 16, gap: 14, paddingBottom: 40 },
   ringWrap: { alignItems: 'center', paddingVertical: 8 },

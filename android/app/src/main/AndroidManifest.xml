@@ -2,19 +2,20 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.deepwork">
 
-    <!-- VPN permission -->
     <uses-permission android:name="android.permission.BIND_VPN_SERVICE" />
-    <!-- Foreground service (keeps VPN alive) -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
-    <!-- Restart on boot -->
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
-    <!-- Internet for AI API calls -->
     <uses-permission android:name="android.permission.INTERNET" />
-    <!-- Device Admin (uninstall protection) -->
     <uses-permission android:name="android.permission.BIND_DEVICE_ADMIN" />
-    <!-- Notifications -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- Calendar -->
+    <uses-permission android:name="android.permission.READ_CALENDAR" />
+    <!-- Exact alarms for calendar auto-start -->
+    <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
+    <uses-permission android:name="android.permission.USE_EXACT_ALARM" />
+    <!-- Keep CPU awake for alarm receiver -->
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
 
     <application
         android:name=".MainApplication"
@@ -34,7 +35,6 @@
             </intent-filter>
         </activity>
 
-        <!-- VPN Service -->
         <service
             android:name=".DeepWorkVpnService"
             android:exported="false"
@@ -45,7 +45,6 @@
             </intent-filter>
         </service>
 
-        <!-- Device Admin Receiver — uninstall protection -->
         <receiver
             android:name=".DeepWorkAdminReceiver"
             android:exported="true"
@@ -58,7 +57,6 @@
             </intent-filter>
         </receiver>
 
-        <!-- Boot receiver — restart session if phone reboots mid-session -->
         <receiver
             android:name=".BootReceiver"
             android:exported="true">
@@ -66,6 +64,11 @@
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
             </intent-filter>
         </receiver>
+
+        <!-- Receives exact alarm trigger for calendar auto-start -->
+        <receiver
+            android:name=".SessionAlarmReceiver"
+            android:exported="false" />
 
     </application>
 </manifest>

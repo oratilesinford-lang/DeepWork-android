@@ -77,6 +77,21 @@ public class VpnModule extends ReactContextBaseJavaModule {
         promise.resolve(DeepWorkVpnService.sessionActive);
     }
 
+    // Pushes the current remaining time into the foreground notification.
+    @ReactMethod
+    public void updateTimer(int remainingSeconds, Promise promise) {
+        DeepWorkVpnService.remainingSeconds = remainingSeconds;
+        Intent tickIntent = new Intent(reactContext, DeepWorkVpnService.class);
+        tickIntent.setAction("TICK");
+        tickIntent.putExtra("remaining", remainingSeconds);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            reactContext.startForegroundService(tickIntent);
+        } else {
+            reactContext.startService(tickIntent);
+        }
+        promise.resolve(null);
+    }
+
     @ReactMethod
     public void checkVpnPermission(Promise promise) {
         Intent vpnIntent = VpnService.prepare(reactContext);

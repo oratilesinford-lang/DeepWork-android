@@ -53,10 +53,20 @@ public class DeepWorkVpnService extends VpnService {
             stopVpn();
             return START_NOT_STICKY;
         }
+        if (intent != null && "TICK".equals(intent.getAction())) {
+            remainingSeconds = intent.getIntExtra("remaining", remainingSeconds);
+            refreshNotification();
+            return START_STICKY;
+        }
 
         startForeground(NOTIF_ID, buildNotification());
         startVpn();
-        return START_STICKY; // Restart if killed
+        return START_STICKY;
+    }
+
+    void refreshNotification() {
+        NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+        if (nm != null) nm.notify(NOTIF_ID, buildNotification());
     }
 
     private void startVpn() {
@@ -248,13 +258,25 @@ public class DeepWorkVpnService extends VpnService {
         PendingIntent pending = PendingIntent.getActivity(this, 0, openApp,
             PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
 
+        String timeText = remainingSeconds > 0
+            ? formatTime(remainingSeconds) + " remaining — stay focused"
+            : "Distractions are blocked. Stay focused.";
+
         return new NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("🔒 DeepWork Session Active")
-            .setContentText("Distractions are blocked. Stay focused.")
+            .setContentTitle("🔒 DeepWork — Session Active")
+            .setContentText(timeText)
             .setSmallIcon(android.R.drawable.ic_lock_lock)
             .setContentIntent(pending)
-            .setOngoing(true) // Cannot be swiped away
+            .setOngoing(true)
             .build();
+    }
+
+    private String formatTime(int secs) {
+        int h = secs / 3600;
+        int m = (secs % 3600) / 60;
+        int s = secs % 60;
+        if (h > 0) return String.format("%d:%02d:%02d", h, m, s);
+        return String.format("%02d:%02d", m, s);
     }
 
     @Override
